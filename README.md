@@ -134,7 +134,8 @@ intercom_send({
 
 ### `intercom_ask`
 
-Sends a question and waits for the target's final assistant response:
+Sends a question and waits for an explicit `intercom_send` reply from the
+target:
 
 ```text
 intercom_ask({
@@ -144,9 +145,20 @@ intercom_ask({
 })
 ```
 
-The question is always queued so an in-progress target turn is not interrupted.
-When the timeout expires, the question remains in the target's inbox and can
-be inspected later with `intercom_read`.
+The target is instructed to think through the question completely and then call:
+
+```text
+intercom_send({
+  to: "<sender session ID>",
+  message: "<final answer>",
+  replyTo: "<token from the incoming question>"
+})
+```
+
+Intermediate assistant messages and partial thoughts are not treated as the
+answer. The question is always queued so an in-progress target turn is not
+interrupted. When the timeout expires, the question remains in the target's
+inbox and can be inspected later with `intercom_read`.
 
 ### `intercom_read`
 
@@ -230,9 +242,9 @@ It does not write messages to the database and does not run a second transport
 layer. Each delivered message includes a small `[intercom]` envelope identifying
 the sender and whether a reply is expected.
 
-`intercom_send` is fire-and-forget. `intercom_ask` waits for the next completed
-assistant response after the admitted prompt. A timed-out or interrupted wait
-does not cancel the target's queued work.
+`intercom_send` is fire-and-forget. `intercom_ask` waits for the matching
+`intercom_send` reply, identified by a per-request token. A timed-out or
+interrupted wait does not cancel the target's queued work.
 
 ## Development
 

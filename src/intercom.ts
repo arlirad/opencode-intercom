@@ -100,6 +100,7 @@ export interface SendResult {
 export interface AskResult {
   readonly target: ResolvedSession
   readonly inboxID: string
+  readonly requestID: string
   readonly text: string
   readonly timedOut: boolean
   readonly aborted: boolean
@@ -237,6 +238,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 const TIMED_OUT = Symbol("timed out")
+const ABORTED = Symbol("aborted")
 
 /**
  * Race `promise` against a deadline without leaving an unhandled rejection when
@@ -255,14 +257,40 @@ async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T | typ
   }
 }
 
+async function withCancellation<T>(
+  promise: Promise<T>,
+  ms: number,
+  signal: AbortSignal | undefined,
+): Promise<T | typeof TIMED_OUT | typeof ABORTED> {
+  if (signal?.aborted) return ABORTED
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
+  const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), ms)
+  })
+  const aborted = new Promise<typeof ABORTED>((resolve) => {
+    if (signal) {
+      onAbort = () => resolve(ABORTED)
+      signal.addEventListener("abort", onAbort, { once: true })
+    }
+  })
+  try {
+    return await Promise.race([promise, deadline, aborted])
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort)
+  }
+}
+
 export function formatIncoming(input: {
   fromLabel: string
   fromID: string
   text: string
   expectsReply: boolean
+  replyTo?: string
 }): string {
   const replyLine = input.expectsReply
-    ? "The sender is waiting for your answer. Answer directly in your response; do not use intercom_send for this reply."
+    ? `The sender is waiting for your answer. Think through the task fully first. When the final answer is ready, reply by calling intercom_send exactly once with to="${input.fromID}", replyTo="${input.replyTo}". Do not treat an intermediate thought or an ordinary assistant response as the answer.`
     : `No reply is required unless the message asks for one. If you do need to answer later, use the intercom_send tool with to="${input.fromID}".`
   return [
     `[intercom] Message from "${input.fromLabel}" (${input.fromID}), another OpenCode session.`,
@@ -294,6 +322,28 @@ export function extractReply(
   }
   if (!text) return { text: "", incomplete: true }
   return { text, incomplete: last.finish === "error" || last.error !== undefined }
+}
+
+export function extractIntercomReply(
+  messages: readonly SessionMessageRow[],
+  requestID: string,
+  expectedFrom: string,
+): { text: string; incomplete: boolean } | undefined {
+  for (const message of messages) {
+    if (message.type !== "user" || !message.metadata || !isRecord(message.metadata.intercom)) continue
+    const intercom = message.metadata.intercom
+    if (
+      intercom.kind !== "reply" ||
+      intercom.requestID !== requestID ||
+      intercom.from !== expectedFrom
+    ) {
+      continue
+    }
+    const body = intercom.body
+    if (typeof body === "string" && body.trim()) return { text: body.trim(), incomplete: false }
+    if (message.text?.trim()) return { text: message.text.trim(), incomplete: true }
+  }
+  return undefined
 }
 
 function describeError(error: unknown): string {
@@ -485,6 +535,7 @@ export class Intercom {
     to: string
     message: string
     delivery?: Delivery
+    replyTo?: string
   }): Promise<SendResult> {
     const text = input.message.trim()
     if (!text) throw new IntercomError("Message is empty.")
@@ -493,7 +544,7 @@ export class Intercom {
 
     const fromAlias = await this.aliasFor(input.callerID)
     const fromLabel = fromAlias ?? (await this.describeSession(input.callerID))?.title ?? shortID(input.callerID)
-    const delivery = input.delivery ?? this.options.defaultDelivery
+    const delivery = input.replyTo ? "steer" : (input.delivery ?? this.options.defaultDelivery)
 
     const inbox = await this.host.sessions.prompt({
       sessionID: target.id,
@@ -507,9 +558,11 @@ export class Intercom {
       metadata: {
         intercom: {
           kind: "message",
+          ...(input.replyTo ? { kind: "reply", requestID: input.replyTo } : {}),
           from: input.callerID,
           fromAlias,
           to: target.id,
+          ...(input.replyTo ? { body: text, replyTo: input.replyTo } : {}),
           createdAt: Date.now(),
         },
       },
@@ -581,6 +634,7 @@ export class Intercom {
     )
     const fromAlias = await this.aliasFor(input.callerID)
     const fromLabel = fromAlias ?? (await this.describeSession(input.callerID))?.title ?? shortID(input.callerID)
+    const requestID = `req_${crypto.randomUUID()}`
 
     const inbox = await this.host.sessions.prompt({
       sessionID: target.id,
@@ -589,12 +643,14 @@ export class Intercom {
         fromID: input.callerID,
         text,
         expectsReply: true,
+        replyTo: requestID,
       }),
       // Queue, so an in-flight turn in the target is never interrupted.
       delivery: "queue",
       metadata: {
         intercom: {
           kind: "question",
+          requestID,
           from: input.callerID,
           fromAlias,
           to: target.id,
@@ -605,15 +661,24 @@ export class Intercom {
 
     this.waiting.set(input.callerID, target.id)
     try {
-      return await this.waitForReply(target, inbox.id, timeoutSeconds * 1000, input.signal)
+      return await this.waitForReply(
+        input.callerID,
+        target,
+        inbox.id,
+        requestID,
+        timeoutSeconds * 1000,
+        input.signal,
+      )
     } finally {
       this.waiting.delete(input.callerID)
     }
   }
 
   private async waitForReply(
+    callerID: string,
     target: ResolvedSession,
     promptID: string,
+    requestID: string,
     timeoutMs: number,
     signal: AbortSignal | undefined,
   ): Promise<AskResult> {
@@ -622,17 +687,16 @@ export class Intercom {
 
     for (;;) {
       if (signal?.aborted) {
-        return { target, inboxID: promptID, text: "", timedOut: false, aborted: true, incomplete: true }
+        return { target, inboxID: promptID, requestID, text: "", timedOut: false, aborted: true, incomplete: true }
       }
 
       const remaining = deadline - Date.now()
       if (remaining <= 0) {
-        const messages = await this.safeContext(target.id)
-        const partial = messages ? extractReply(messages, promptID) : undefined
         return {
           target,
           inboxID: promptID,
-          text: partial?.text ?? "",
+          requestID,
+          text: "",
           timedOut: true,
           aborted: false,
           incomplete: true,
@@ -648,19 +712,23 @@ export class Intercom {
         }
       }
 
-      const outcome = await withDeadline(this.host.sessions.wait({ sessionID: target.id }), remaining)
+      const outcome = await withCancellation(this.host.sessions.wait({ sessionID: callerID }), remaining, signal)
+      if (outcome === ABORTED) {
+        return { target, inboxID: promptID, requestID, text: "", timedOut: false, aborted: true, incomplete: true }
+      }
       if (outcome === TIMED_OUT) continue
 
-      const messages = await this.safeContext(target.id)
+      const messages = await this.safeContext(callerID)
       if (!messages) {
         await sleep(250)
         continue
       }
-      const reply = extractReply(messages, promptID)
+      const reply = extractIntercomReply(messages, requestID, target.id)
       if (reply) {
         return {
           target,
           inboxID: promptID,
+          requestID,
           text: reply.text,
           timedOut: false,
           aborted: false,

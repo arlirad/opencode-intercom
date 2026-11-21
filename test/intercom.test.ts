@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   Intercom,
+  extractIntercomReply,
   extractReply,
   formatIncoming,
   statusOf,
@@ -29,6 +30,7 @@ class FakeSessions implements IntercomSessions {
   }> = []
   waiters = new Map<string, Array<() => void>>()
   responder?: (sessionID: string, promptID: string) => SessionMessageRow | undefined
+  explicitReply?: string
   private counter = 0
 
   async create(input?: {
@@ -72,12 +74,31 @@ class FakeSessions implements IntercomSessions {
     })
     this.messages.set(input.sessionID, messages)
     const reply = this.responder?.(input.sessionID, promptID)
-    if (reply) {
+    const intercom = input.metadata?.intercom
+    if (reply && intercom && typeof intercom === "object" && "kind" in intercom && intercom.kind === "question") {
       setTimeout(() => {
-        const list = this.messages.get(input.sessionID) ?? []
-        list.push(reply)
-        this.messages.set(input.sessionID, list)
-        this.flush(input.sessionID)
+        const targetMessages = this.messages.get(input.sessionID) ?? []
+        targetMessages.push(reply)
+        this.messages.set(input.sessionID, targetMessages)
+        const callerID = "from" in intercom && typeof intercom.from === "string" ? intercom.from : ""
+        const replyMessage: SessionMessageRow = {
+          id: `${promptID}_reply`,
+          type: "user",
+          time: { created: Date.now() },
+          text: `wrapped: ${reply.content?.[0]?.text ?? ""}`,
+          metadata: {
+            intercom: {
+              kind: "reply",
+              requestID: "requestID" in intercom ? intercom.requestID : undefined,
+              from: input.sessionID,
+              body: this.explicitReply ?? reply.content?.[0]?.text ?? "",
+            },
+          },
+        }
+        const list = this.messages.get(callerID) ?? []
+        list.push(replyMessage)
+        this.messages.set(callerID, list)
+        this.flush(callerID)
       }, 5)
     }
     return { id: promptID, sessionID: input.sessionID, time: { created: Date.now() } }
@@ -89,11 +110,6 @@ class FakeSessions implements IntercomSessions {
 
   async wait(input: { sessionID: string }) {
     const list = this.messages.get(input.sessionID) ?? []
-    const lastUser = [...list].reverse().find((message) => message.type === "user")
-    const hasReply =
-      lastUser !== undefined &&
-      list.slice(list.indexOf(lastUser) + 1).some((message) => message.type === "assistant" && message.finish !== undefined)
-    if (hasReply) return
     await new Promise<void>((resolve) => {
       const waiters = this.waiters.get(input.sessionID) ?? []
       waiters.push(resolve)
@@ -145,7 +161,7 @@ describe("formatIncoming", () => {
     expect(text).toContain('from "backend" (ses_alpha)')
     expect(text).toContain("What is the API shape?")
     expect(text).toContain("waiting for your answer")
-    expect(text).not.toContain('to="ses_alpha"')
+    expect(text).toContain('to="ses_alpha"')
   })
 
   test("gives the async reply target for fire-and-forget messages", () => {
@@ -260,6 +276,17 @@ describe("send", () => {
     expect(prompt.metadata).toMatchObject({
       intercom: { kind: "message", from: "ses_alpha000000000001", to: "ses_beta0000000000002" },
     })
+
+    await intercom.send({
+      callerID: "ses_beta0000000000002",
+      to: "Backend API",
+      message: "Final answer",
+      replyTo: "req_test",
+    })
+    expect(sessions.prompts.at(-1)!.delivery).toBe("steer")
+    expect(sessions.prompts.at(-1)!.metadata).toMatchObject({
+      intercom: { kind: "reply", requestID: "req_test", body: "Final answer" },
+    })
   })
 })
 
@@ -308,6 +335,26 @@ describe("ask", () => {
     expect(result.text).toBe("Use PATCH /users/:id")
     expect(sessions.prompts[0]!.delivery).toBe("queue")
     expect(sessions.prompts[0]!.text).toContain("waiting for your answer")
+  })
+
+  test("ignores an earlier thought and returns only the explicit send reply", async () => {
+    const sessions = new FakeSessions()
+    sessions.responder = (_sessionID, promptID) => ({
+      id: `${promptID}_thought`,
+      type: "assistant",
+      time: { created: Date.now() },
+      content: [{ type: "text", text: "First I need to inspect the constraints..." }],
+      finish: "stop",
+    })
+    sessions.explicitReply = "Final recommendation after checking everything."
+    const intercom = new Intercom(host(sessions))
+    const result = await intercom.ask({
+      callerID: "ses_alpha000000000001",
+      to: "Frontend UI",
+      message: "What is the final recommendation?",
+      timeoutSeconds: 5,
+    })
+    expect(result.text).toBe("Final recommendation after checking everything.")
   })
 
   test("times out without dropping the queued question", async () => {

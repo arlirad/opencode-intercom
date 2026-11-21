@@ -183,6 +183,11 @@ export default Plugin.define({
               description:
                 '"queue" (default) waits until the target finishes its current turn; "steer" interrupts the current turn.',
             },
+            replyTo: {
+              type: "string",
+              description:
+                "Internal correlation token used by intercom_ask. When replying to an intercom question, pass the exact replyTo token from the incoming message. Reply delivery is automatically steered to the waiting session.",
+            },
           },
           required: ["to", "message"],
           additionalProperties: false,
@@ -195,6 +200,7 @@ export default Plugin.define({
               to: requireString(input, "to"),
               message: requireString(input, "message"),
               delivery: optionalDelivery(input),
+              replyTo: optionalString(input, "replyTo"),
             })
             return { content: intercom.formatSend(result) }
           } catch (error) {
@@ -206,7 +212,7 @@ export default Plugin.define({
       editor.add({
         name: "ask",
         description:
-          "Send a question to another OpenCode session and wait for its reply. Blocks this turn until the target session finishes its answer or the timeout expires. The target answers directly in its response; its final assistant text is returned here. Use intercom_send instead for fire-and-forget messages.",
+          "Send a question to another OpenCode session and wait for an explicit intercom_send reply. The target is instructed to think fully, then call intercom_send with the supplied replyTo token; intermediate assistant text is never returned as the answer. Use intercom_send instead for fire-and-forget messages.",
         input: {
           type: "object",
           properties: {

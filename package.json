@@ -1,0 +1,41 @@
+{
+  "name": "opencode-intercom",
+  "version": "0.1.0",
+  "description": "Let OpenCode sessions talk to each other: address other sessions, send messages, ask questions and read replies.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/arlirad/opencode-intercom.git"
+  },
+  "homepage": "https://github.com/arlirad/opencode-intercom#readme",
+  "bugs": {
+    "url": "https://github.com/arlirad/opencode-intercom/issues"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "intercom",
+    "sessions"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.3.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

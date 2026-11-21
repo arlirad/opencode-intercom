@@ -1,0 +1,254 @@
+# OpenCode Intercom
+
+**OpenCode Intercom** is an OpenCode v2 plugin that lets independent OpenCode
+sessions communicate with each other. It adds tools for discovering sessions,
+delivering prompts, waiting for replies, reading history, and creating new
+sessions.
+
+Messages are delivered through OpenCode's native session API. The receiving
+session gets a normal user prompt and runs its regular agent loop, including
+its configured tools, permissions, model, and instructions.
+
+## Features
+
+- **Session discovery**: list sessions with aliases, titles, IDs, and status.
+- **Direct messaging**: send a prompt to another session without waiting.
+- **Request and reply**: ask another session a question and wait for its final
+  assistant response.
+- **Named sessions**: assign short aliases such as `backend` or `reviewer`.
+- **Session creation**: create independent or child sessions with a title and
+  selected agent.
+- **History inspection**: read recent user, assistant, synthetic, and system
+  messages.
+- **Native delivery**: use OpenCode's `session.prompt` API instead of files,
+  polling databases, or an external broker.
+- **Deadlock protection**: reject simple A-waits-for-B / B-waits-for-A
+  question cycles.
+- **Persistent aliases**: store aliases in OpenCode plugin storage.
+
+## Requirements
+
+- OpenCode v2
+- Node.js 20 or newer
+- npm
+
+The plugin is tested against OpenCode `2.3.0`.
+
+## Installation
+
+### Local plugin
+
+Clone the repository:
+
+```bash
+git clone https://github.com/arlirad/opencode-intercom
+```
+
+Add the plugin to the global OpenCode configuration in
+`~/.config/opencode/opencode.jsonc`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/absolute/path/to/opencode-intercom",
+      "options": {
+        "scope": "all"
+      }
+    }
+  ]
+}
+```
+
+OpenCode watches its configuration and reloads plugins automatically. You can
+also run:
+
+```bash
+opencode reload
+```
+
+The plugin can be installed project-locally by adding the same entry to a
+project `opencode.jsonc`.
+
+### npm package
+
+The package is structured for npm publishing:
+
+```bash
+npm install opencode-intercom
+```
+
+Then use `"opencode-intercom"` as the plugin entry in `opencode.jsonc`.
+
+## Tools
+
+### `intercom_sessions`
+
+Lists sessions visible under the configured scope.
+
+```text
+intercom_sessions({ includeChildren: true })
+```
+
+By default, child sessions are omitted from the output. Use
+`includeChildren: true` to include them.
+
+### `intercom_name`
+
+Assigns or clears the alias of the current session:
+
+```text
+intercom_name({ name: "backend" })
+intercom_name({ name: "" })
+```
+
+Aliases are local to the OpenCode plugin storage and must be unique. Allowed
+characters are letters, digits, `.`, `_`, and `-`.
+
+### `intercom_send`
+
+Delivers a message and returns as soon as OpenCode admits it into the target
+session:
+
+```text
+intercom_send({
+  to: "backend",
+  message: "Please check the API contract."
+})
+```
+
+The target can be an alias, full session ID, or unambiguous title. Delivery is
+`queue` by default:
+
+```text
+intercom_send({
+  to: "backend",
+  message: "This is urgent.",
+  delivery: "steer"
+})
+```
+
+- `queue` waits until the target finishes its current turn.
+- `steer` delivers the prompt while steering the current turn.
+
+### `intercom_ask`
+
+Sends a question and waits for the target's final assistant response:
+
+```text
+intercom_ask({
+  to: "reviewer",
+  message: "Are these changes safe to merge?",
+  timeoutSeconds: 120
+})
+```
+
+The question is always queued so an in-progress target turn is not interrupted.
+When the timeout expires, the question remains in the target's inbox and can
+be inspected later with `intercom_read`.
+
+### `intercom_read`
+
+Reads recent messages from the current or another session:
+
+```text
+intercom_read({
+  session: "backend",
+  limit: 10,
+  assistantOnly: true
+})
+```
+
+### `intercom_create`
+
+Creates a new session:
+
+```text
+intercom_create({
+  title: "API worker",
+  agent: "build"
+})
+```
+
+To create a child session:
+
+```text
+intercom_create({
+  title: "Frontend review",
+  agent: "reviewer",
+  parent: "main"
+})
+```
+
+The tool returns the new session ID. The new session starts idle; use
+`intercom_send` to give it work.
+
+## Configuration
+
+Plugin options are supplied using the object form in `opencode.jsonc`:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "opencode-intercom",
+      "options": {
+        "scope": "all",
+        "limit": 100,
+        "defaultDelivery": "queue",
+        "defaultTimeoutSeconds": 300
+      }
+    }
+  ]
+}
+```
+
+- `scope`: session visibility, either `directory`, `project`, or `all`.
+  Default: `directory`.
+- `limit`: maximum number of sessions loaded when resolving names. Default:
+  `100`, maximum: `500`.
+- `defaultDelivery`: default delivery for `intercom_send`, either `queue` or
+  `steer`. Default: `queue`.
+- `defaultTimeoutSeconds`: default wait time for `intercom_ask`. Default:
+  `300`, maximum: `3600`.
+
+Use `scope: "all"` when sessions from different projects need to communicate.
+
+## Message model
+
+The plugin calls OpenCode's native session methods:
+
+```text
+ctx.session.prompt(...)
+ctx.session.context(...)
+ctx.session.wait(...)
+ctx.session.create(...)
+```
+
+It does not write messages to the database and does not run a second transport
+layer. Each delivered message includes a small `[intercom]` envelope identifying
+the sender and whether a reply is expected.
+
+`intercom_send` is fire-and-forget. `intercom_ask` waits for the next completed
+assistant response after the admitted prompt. A timed-out or interrupted wait
+does not cancel the target's queued work.
+
+## Development
+
+```bash
+npm install
+npx tsc --noEmit
+bun test
+```
+
+The implementation is split into:
+
+- `src/index.ts`: OpenCode plugin registration and tool definitions.
+- `src/intercom.ts`: session resolution, delivery, waiting, aliases, and
+  formatting.
+- `test/intercom.test.ts`: unit tests using a fake OpenCode session host.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

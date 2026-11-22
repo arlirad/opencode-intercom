@@ -319,7 +319,7 @@ describe("create", () => {
 })
 
 describe("ask", () => {
-  test("waits for the target's final answer and returns it", async () => {
+  test("dispatches without waiting for the target", async () => {
     const sessions = new FakeSessions()
     sessions.responder = (_sessionID, promptID) => assistant(`${promptID}_answer`, "Use PATCH /users/:id")
     const intercom = new Intercom(host(sessions))
@@ -328,77 +328,27 @@ describe("ask", () => {
       callerID: "ses_alpha000000000001",
       to: "Frontend UI",
       message: "Which endpoint should I call?",
-      timeoutSeconds: 5,
     })
 
-    expect(result.timedOut).toBe(false)
-    expect(result.text).toBe("Use PATCH /users/:id")
+    expect(result.requestID).toMatch(/^req_/)
     expect(sessions.prompts[0]!.delivery).toBe("queue")
     expect(sessions.prompts[0]!.text).toContain("waiting for your answer")
   })
 
-  test("ignores an earlier thought and returns only the explicit send reply", async () => {
+  test("includes a correlation token for the explicit reply", async () => {
     const sessions = new FakeSessions()
-    sessions.responder = (_sessionID, promptID) => ({
-      id: `${promptID}_thought`,
-      type: "assistant",
-      time: { created: Date.now() },
-      content: [{ type: "text", text: "First I need to inspect the constraints..." }],
-      finish: "stop",
-    })
-    sessions.explicitReply = "Final recommendation after checking everything."
     const intercom = new Intercom(host(sessions))
     const result = await intercom.ask({
       callerID: "ses_alpha000000000001",
       to: "Frontend UI",
       message: "What is the final recommendation?",
-      timeoutSeconds: 5,
     })
-    expect(result.text).toBe("Final recommendation after checking everything.")
+    expect(sessions.prompts[0]!.text).toContain(`replyTo="${result.requestID}"`)
+    expect(sessions.prompts[0]!.metadata).toMatchObject({
+      intercom: { kind: "question", requestID: result.requestID },
+    })
   })
 
-  test("times out without dropping the queued question", async () => {
-    const sessions = new FakeSessions()
-    const intercom = new Intercom(host(sessions))
-    const result = await intercom.ask({
-      callerID: "ses_alpha000000000001",
-      to: "Frontend UI",
-      message: "Are you there?",
-      timeoutSeconds: 0.2,
-    })
-    expect(result.timedOut).toBe(true)
-    expect(result.text).toBe("")
-    expect(sessions.prompts).toHaveLength(1)
-  })
-
-  test("detects a question cycle instead of deadlocking", async () => {
-    const sessions = new FakeSessions()
-    const intercom = new Intercom(host(sessions))
-    const controller = new AbortController()
-
-    const first = intercom.ask({
-      callerID: "ses_alpha000000000001",
-      to: "Frontend UI",
-      message: "Question for you",
-      timeoutSeconds: 30,
-      signal: controller.signal,
-    })
-    await new Promise((resolve) => setTimeout(resolve, 20))
-
-    await expect(
-      intercom.ask({
-        callerID: "ses_beta0000000000002",
-        to: "Backend API",
-        message: "Question back",
-        timeoutSeconds: 30,
-      }),
-    ).rejects.toThrow(/Deadlock/)
-
-    controller.abort()
-    sessions.flush("ses_beta0000000000002")
-    const stopped = await first
-    expect(stopped.aborted).toBe(true)
-  })
 })
 
 describe("read and list", () => {

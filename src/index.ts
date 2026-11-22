@@ -212,7 +212,7 @@ export default Plugin.define({
       editor.add({
         name: "ask",
         description:
-          "Send a question to another OpenCode session and wait for an explicit intercom_send reply. The target is instructed to think fully, then call intercom_send with the supplied replyTo token; intermediate assistant text is never returned as the answer. Use intercom_send instead for fire-and-forget messages.",
+          "Send a question to another OpenCode session without blocking the current turn. The target is instructed to think fully, then call intercom_send with the supplied replyTo token; the final answer arrives later as a separate intercom message. Use intercom_send instead for fire-and-forget messages that do not require a reply.",
         input: {
           type: "object",
           properties: {
@@ -223,10 +223,6 @@ export default Plugin.define({
             message: {
               type: "string",
               description: "Question or request to deliver to the target session.",
-            },
-            timeoutSeconds: {
-              type: "number",
-              description: "How long to wait for the reply. Defaults to the plugin setting (300 seconds). Maximum 3600.",
             },
           },
           required: ["to", "message"],
@@ -239,8 +235,6 @@ export default Plugin.define({
               callerID: context.sessionID,
               to: requireString(input, "to"),
               message: requireString(input, "message"),
-              timeoutSeconds: optionalNumber(input, "timeoutSeconds"),
-              signal: context.signal,
             })
             return { content: intercom.formatAsk(result) }
           } catch (error) {

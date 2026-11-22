@@ -134,8 +134,9 @@ intercom_send({
 
 ### `intercom_ask`
 
-Sends a question and waits for an explicit `intercom_send` reply from the
-target:
+Sends a question without blocking the current agent turn. The target is told to
+think through the task and send the final answer explicitly with
+`intercom_send`:
 
 ```text
 intercom_ask({
@@ -156,9 +157,9 @@ intercom_send({
 ```
 
 Intermediate assistant messages and partial thoughts are not treated as the
-answer. The question is always queued so an in-progress target turn is not
-interrupted. When the timeout expires, the question remains in the target's
-inbox and can be inspected later with `intercom_read`.
+answer. `intercom_ask` returns immediately with a request ID. The final reply
+is delivered later to the asking session as a separate intercom message.
+There is no wait timeout because the caller is never blocked.
 
 ### `intercom_read`
 
@@ -242,9 +243,9 @@ It does not write messages to the database and does not run a second transport
 layer. Each delivered message includes a small `[intercom]` envelope identifying
 the sender and whether a reply is expected.
 
-`intercom_send` is fire-and-forget. `intercom_ask` waits for the matching
-`intercom_send` reply, identified by a per-request token. A timed-out or
-interrupted wait does not cancel the target's queued work.
+`intercom_send` is fire-and-forget. `intercom_ask` is also non-blocking: it
+queues a question and returns a per-request token. The target's matching
+`intercom_send` reply is steered into the asking session as a separate message.
 
 ## Development
 

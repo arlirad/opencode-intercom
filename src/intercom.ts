@@ -101,10 +101,6 @@ export interface AskResult {
   readonly target: ResolvedSession
   readonly inboxID: string
   readonly requestID: string
-  readonly text: string
-  readonly timedOut: boolean
-  readonly aborted: boolean
-  readonly incomplete: boolean
 }
 
 export interface ReadResult {
@@ -237,51 +233,6 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-const TIMED_OUT = Symbol("timed out")
-const ABORTED = Symbol("aborted")
-
-/**
- * Race `promise` against a deadline without leaving an unhandled rejection when
- * the deadline wins. The abandoned promise is allowed to settle on its own.
- */
-async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
-  if (ms <= 0) return TIMED_OUT
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
-    timer = setTimeout(() => resolve(TIMED_OUT), ms)
-  })
-  try {
-    return await Promise.race([promise, deadline])
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
-}
-
-async function withCancellation<T>(
-  promise: Promise<T>,
-  ms: number,
-  signal: AbortSignal | undefined,
-): Promise<T | typeof TIMED_OUT | typeof ABORTED> {
-  if (signal?.aborted) return ABORTED
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let onAbort: (() => void) | undefined
-  const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
-    timer = setTimeout(() => resolve(TIMED_OUT), ms)
-  })
-  const aborted = new Promise<typeof ABORTED>((resolve) => {
-    if (signal) {
-      onAbort = () => resolve(ABORTED)
-      signal.addEventListener("abort", onAbort, { once: true })
-    }
-  })
-  try {
-    return await Promise.race([promise, deadline, aborted])
-  } finally {
-    if (timer) clearTimeout(timer)
-    if (signal && onAbort) signal.removeEventListener("abort", onAbort)
-  }
-}
-
 export function formatIncoming(input: {
   fromLabel: string
   fromID: string
@@ -360,9 +311,6 @@ function describeError(error: unknown): string {
 export class Intercom {
   private readonly host: IntercomHost
   private readonly options: Required<Pick<IntercomOptions, "scope" | "limit" | "defaultDelivery" | "defaultTimeoutSeconds">>
-  /** caller session ID -> session ID it is currently waiting for */
-  private readonly waiting = new Map<string, string>()
-
   constructor(host: IntercomHost) {
     this.host = host
     this.options = {
@@ -600,38 +548,16 @@ export class Intercom {
     ].join(" ")
   }
 
-  private assertNoCycle(callerID: string, targetID: string): void {
-    const seen = new Set<string>()
-    let node: string | undefined = targetID
-    while (node !== undefined) {
-      if (node === callerID) {
-        throw new IntercomError(
-          "Deadlock: the target session is already waiting for this session to answer. Answer its pending message instead of asking back.",
-        )
-      }
-      if (seen.has(node)) return
-      seen.add(node)
-      node = this.waiting.get(node)
-    }
-  }
-
   async ask(input: {
     callerID: string
     to: string
     message: string
-    timeoutSeconds?: number
-    signal?: AbortSignal
   }): Promise<AskResult> {
     const text = input.message.trim()
     if (!text) throw new IntercomError("Message is empty.")
     const target = await this.resolve(input.to, input.callerID)
     if (target.id === input.callerID) throw new IntercomError("A session cannot ask itself.")
-    this.assertNoCycle(input.callerID, target.id)
 
-    const timeoutSeconds = Math.max(
-      1,
-      Math.min(input.timeoutSeconds ?? this.options.defaultTimeoutSeconds, MAX_TIMEOUT_SECONDS),
-    )
     const fromAlias = await this.aliasFor(input.callerID)
     const fromLabel = fromAlias ?? (await this.describeSession(input.callerID))?.title ?? shortID(input.callerID)
     const requestID = `req_${crypto.randomUUID()}`
@@ -659,92 +585,7 @@ export class Intercom {
       },
     })
 
-    this.waiting.set(input.callerID, target.id)
-    try {
-      return await this.waitForReply(
-        input.callerID,
-        target,
-        inbox.id,
-        requestID,
-        timeoutSeconds * 1000,
-        input.signal,
-      )
-    } finally {
-      this.waiting.delete(input.callerID)
-    }
-  }
-
-  private async waitForReply(
-    callerID: string,
-    target: ResolvedSession,
-    promptID: string,
-    requestID: string,
-    timeoutMs: number,
-    signal: AbortSignal | undefined,
-  ): Promise<AskResult> {
-    const deadline = Date.now() + timeoutMs
-    let admitted = false
-
-    for (;;) {
-      if (signal?.aborted) {
-        return { target, inboxID: promptID, requestID, text: "", timedOut: false, aborted: true, incomplete: true }
-      }
-
-      const remaining = deadline - Date.now()
-      if (remaining <= 0) {
-        return {
-          target,
-          inboxID: promptID,
-          requestID,
-          text: "",
-          timedOut: true,
-          aborted: false,
-          incomplete: true,
-        }
-      }
-
-      if (!admitted) {
-        const messages = await this.safeContext(target.id)
-        admitted = messages?.some((message) => message.id === promptID) ?? false
-        if (!admitted) {
-          await sleep(Math.min(200, remaining))
-          continue
-        }
-      }
-
-      const outcome = await withCancellation(this.host.sessions.wait({ sessionID: callerID }), remaining, signal)
-      if (outcome === ABORTED) {
-        return { target, inboxID: promptID, requestID, text: "", timedOut: false, aborted: true, incomplete: true }
-      }
-      if (outcome === TIMED_OUT) continue
-
-      const messages = await this.safeContext(callerID)
-      if (!messages) {
-        await sleep(250)
-        continue
-      }
-      const reply = extractIntercomReply(messages, requestID, target.id)
-      if (reply) {
-        return {
-          target,
-          inboxID: promptID,
-          requestID,
-          text: reply.text,
-          timedOut: false,
-          aborted: false,
-          incomplete: reply.incomplete,
-        }
-      }
-      await sleep(250)
-    }
-  }
-
-  private async safeContext(sessionID: string): Promise<readonly SessionMessageRow[] | undefined> {
-    try {
-      return await this.host.sessions.context({ sessionID })
-    } catch {
-      return undefined
-    }
+    return { target, inboxID: inbox.id, requestID }
   }
 
   async read(input: {
@@ -787,14 +628,7 @@ export class Intercom {
   }
 
   formatAsk(result: AskResult): string {
-    const header = `Reply from ${this.label(result.target)} (${result.target.id}):`
-    if (result.aborted) return `Stopped waiting for ${this.label(result.target)} (${result.target.id}).`
-    if (result.timedOut) {
-      const partial = result.text ? `\n\nLast text seen:\n${result.text}` : ""
-      return `Timed out waiting for ${this.label(result.target)} (${result.target.id}). The question is still queued there; use intercom_read later to check its answer.${partial}`
-    }
-    const note = result.incomplete ? "\n\n(the reply looks incomplete; check the session with intercom_read)" : ""
-    return `${header}\n${result.text || "(the session finished without a text reply)"}${note}`
+    return `Question delivered to ${this.label(result.target)} (${result.target.id}). The current turn continues without waiting. The target will send the final answer back as a separate intercom message. Request: ${result.requestID}.`
   }
 
   formatRead(result: ReadResult): string {

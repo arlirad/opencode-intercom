@@ -38,7 +38,8 @@ function readOptions(options: Readonly<Record<string, unknown>>): IntercomOption
         throw new Error(`Intercom peer "${id}" must use HTTPS, unless it connects to localhost.`)
       }
       const passwordEnv = typeof peerConfig.passwordEnv === "string" ? peerConfig.passwordEnv : undefined
-      const password = passwordEnv ? process.env[passwordEnv] : undefined
+      const configuredPassword = typeof peerConfig.password === "string" ? peerConfig.password : undefined
+      const password = passwordEnv ? process.env[passwordEnv] : configuredPassword
       if (passwordEnv && !password) {
         throw new Error(`Intercom peer "${id}" requires environment variable ${passwordEnv}.`)
       }

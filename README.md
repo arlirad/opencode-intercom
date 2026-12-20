@@ -270,8 +270,24 @@ Use the same pair of IDs on both sides:
 ```
 
 Set each password in the environment of the OpenCode server process. The
-optional `username` defaults to `opencode`. Never put passwords in
-`opencode.jsonc`. Peer URLs must use HTTPS, except for `localhost` connections.
+optional `username` defaults to `opencode`. For a quick local setup, a direct
+password is also supported:
+
+```jsonc
+{
+  "hostID": "workstation",
+  "peers": {
+    "build-server": {
+      "url": "https://build-server.example:4096",
+      "username": "opencode",
+      "password": "mocne-haslo"
+    }
+  }
+}
+```
+
+When both `passwordEnv` and `password` are present, `passwordEnv` takes
+precedence. Peer URLs must use HTTPS, except for `localhost` connections.
 Expose the OpenCode API only on a trusted network such as a VPN, and enable
 server authentication.
 

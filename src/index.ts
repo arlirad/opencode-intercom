@@ -39,10 +39,7 @@ function readOptions(options: Readonly<Record<string, unknown>>): IntercomOption
       }
       const passwordEnv = typeof peerConfig.passwordEnv === "string" ? peerConfig.passwordEnv : undefined
       const configuredPassword = typeof peerConfig.password === "string" ? peerConfig.password : undefined
-      const password = passwordEnv ? process.env[passwordEnv] : configuredPassword
-      if (passwordEnv && !password) {
-        throw new Error(`Intercom peer "${id}" requires environment variable ${passwordEnv}.`)
-      }
+      const password = (passwordEnv ? process.env[passwordEnv] : undefined) ?? configuredPassword
       const username = typeof peerConfig.username === "string" ? peerConfig.username : "opencode"
       const headers = password
         ? { Authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` }

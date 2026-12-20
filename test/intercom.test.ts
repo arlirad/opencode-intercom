@@ -274,7 +274,7 @@ describe("send", () => {
     expect(prompt.text).toContain('from "backend"')
     expect(prompt.text).toContain("Please expose the new field.")
     expect(prompt.metadata).toMatchObject({
-      intercom: { kind: "message", from: "ses_alpha000000000001", to: "ses_beta0000000000002" },
+      intercom: { kind: "message", from: "local/ses_alpha000000000001", to: "ses_beta0000000000002" },
     })
 
     await intercom.send({
@@ -286,6 +286,79 @@ describe("send", () => {
     expect(sessions.prompts.at(-1)!.delivery).toBe("steer")
     expect(sessions.prompts.at(-1)!.metadata).toMatchObject({
       intercom: { kind: "reply", requestID: "req_test", body: "Final answer" },
+    })
+  })
+
+  test("routes qualified host/session references through a peer client", async () => {
+    const local = new FakeSessions()
+    const remote = new FakeSessions()
+    const intercom = new Intercom({
+      ...host(local, {
+        hostID: "workstation",
+        peers: {
+          server: { id: "server", url: "https://server.example", sessions: remote },
+        },
+      }),
+    })
+
+    const result = await intercom.send({
+      callerID: "ses_alpha000000000001",
+      to: "server/ses_beta0000000000002",
+      message: "Remote hello",
+    })
+    expect(result.target.hostID).toBe("server")
+    expect(remote.prompts).toHaveLength(1)
+    expect(remote.prompts[0]!.sessionID).toBe("ses_beta0000000000002")
+    expect(remote.prompts[0]!.text).toContain('from "Backend API" (workstation/ses_alpha000000000001)')
+  })
+
+  test("routes a remote ask reply back through the configured peer", async () => {
+    const local = new FakeSessions()
+    const remote = new FakeSessions()
+    const intercom = new Intercom({
+      ...host(local, {
+        hostID: "workstation",
+        peers: {
+          server: { id: "server", url: "https://server.example", sessions: remote },
+        },
+      }),
+    })
+    const ask = await intercom.ask({
+      callerID: "ses_alpha000000000001",
+      to: "server/ses_beta0000000000002",
+      message: "Please check this.",
+    })
+    const question = remote.prompts[0]!
+    expect(question.metadata).toMatchObject({
+      intercom: {
+        kind: "question",
+        from: "workstation/ses_alpha000000000001",
+        to: "server/ses_beta0000000000002",
+      },
+    })
+    expect(ask.target.hostID).toBe("server")
+
+    const serverIntercom = new Intercom({
+      ...host(remote, {
+        hostID: "server",
+        peers: {
+          workstation: { id: "workstation", url: "https://workstation.example", sessions: local },
+        },
+      }),
+    })
+    const reply = await serverIntercom.send({
+      callerID: "ses_beta0000000000002",
+      to: "workstation/ses_alpha000000000001",
+      message: "I checked it; this is safe.",
+      replyTo: ask.requestID,
+    })
+    expect(reply.delivery).toBe("steer")
+    expect(local.prompts.at(-1)!.metadata).toMatchObject({
+      intercom: {
+        kind: "reply",
+        requestID: ask.requestID,
+        from: "server/ses_beta0000000000002",
+      },
     })
   })
 })

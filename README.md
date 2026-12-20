@@ -141,8 +141,7 @@ think through the task and send the final answer explicitly with
 ```text
 intercom_ask({
   to: "reviewer",
-  message: "Are these changes safe to merge?",
-  timeoutSeconds: 120
+  message: "Are these changes safe to merge?"
 })
 ```
 
@@ -209,8 +208,7 @@ Plugin options are supplied using the object form in `opencode.jsonc`:
       "options": {
         "scope": "all",
         "limit": 100,
-        "defaultDelivery": "queue",
-        "defaultTimeoutSeconds": 300
+        "defaultDelivery": "queue"
       }
     }
   ]
@@ -223,10 +221,72 @@ Plugin options are supplied using the object form in `opencode.jsonc`:
   `100`, maximum: `500`.
 - `defaultDelivery`: default delivery for `intercom_send`, either `queue` or
   `steer`. Default: `queue`.
-- `defaultTimeoutSeconds`: default wait time for `intercom_ask`. Default:
-  `300`, maximum: `3600`.
 
 Use `scope: "all"` when sessions from different projects need to communicate.
+
+### Inter-host peers
+
+Each OpenCode host needs a stable ID and a peer entry for every other host.
+Use the same pair of IDs on both sides:
+
+```jsonc
+// Host A
+{
+  "plugins": [
+    {
+      "package": "opencode-intercom",
+      "options": {
+        "hostID": "workstation",
+        "peers": {
+          "build-server": {
+            "url": "https://build-server.example:4096",
+            "passwordEnv": "OPENCODE_BUILDSERVER_PASSWORD"
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+```jsonc
+// Host B
+{
+  "plugins": [
+    {
+      "package": "opencode-intercom",
+      "options": {
+        "hostID": "build-server",
+        "peers": {
+          "workstation": {
+            "url": "https://workstation.example:4096",
+            "passwordEnv": "OPENCODE_WORKSTATION_PASSWORD"
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+Set each password in the environment of the OpenCode server process. The
+optional `username` defaults to `opencode`. Never put passwords in
+`opencode.jsonc`. Peer URLs must use HTTPS, except for `localhost` connections.
+Expose the OpenCode API only on a trusted network such as a VPN, and enable
+server authentication.
+
+Address a remote session as `hostID/sessionID`, for example:
+
+```text
+intercom_send({
+  to: "build-server/ses_abc123",
+  message: "Please run the release build."
+})
+```
+
+`intercom_sessions` lists sessions from configured peers. `intercom_ask` uses
+the same qualified route for its asynchronous reply, so the remote host must
+also configure the originating host as a peer.
 
 ## Message model
 

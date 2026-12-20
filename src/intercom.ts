@@ -51,7 +51,28 @@ export interface IntercomSessions {
     readonly metadata?: Record<string, unknown>
   }): Promise<{ readonly id: string; readonly sessionID: string; readonly time: { readonly created: number } }>
   context(input: { readonly sessionID: string }): Promise<readonly SessionMessageRow[]>
-  wait(input: { readonly sessionID: string }): Promise<void>
+}
+
+export interface PeerSessionClient {
+  list(input?: {
+    readonly limit?: number
+    readonly order?: "asc" | "desc"
+    readonly archived?: boolean
+  }): Promise<{ readonly data: readonly SessionRow[] }>
+  get(input: { readonly sessionID: string }): Promise<SessionRow>
+  prompt(input: {
+    readonly sessionID: string
+    readonly text: string
+    readonly delivery?: Delivery
+    readonly metadata?: Record<string, unknown>
+  }): Promise<{ readonly id: string; readonly sessionID: string; readonly time: { readonly created: number } }>
+  context(input: { readonly sessionID: string }): Promise<readonly SessionMessageRow[]>
+}
+
+export interface IntercomPeer {
+  readonly id: string
+  readonly url: string
+  readonly sessions: PeerSessionClient
 }
 
 export interface IntercomStorage {
@@ -60,14 +81,16 @@ export interface IntercomStorage {
 }
 
 export interface IntercomOptions {
+  /** Stable ID used to address this OpenCode host from configured peers. */
+  readonly hostID?: string
+  /** Trusted OpenCode API hosts, keyed by their stable host ID. */
+  readonly peers?: Readonly<Record<string, IntercomPeer>>
   /** Which sessions `intercom_sessions` and title matching see. Defaults to `directory`. */
   readonly scope?: "directory" | "project" | "all"
   /** How many sessions to load for listing and title matching. Defaults to 100. */
   readonly limit?: number
   /** Delivery used by `intercom_send` when the caller does not choose one. Defaults to `queue`. */
   readonly defaultDelivery?: Delivery
-  /** How long `intercom_ask` waits for a reply by default, in seconds. Defaults to 300. */
-  readonly defaultTimeoutSeconds?: number
 }
 
 export interface IntercomHost {
@@ -85,6 +108,7 @@ interface AliasStore {
 
 export interface ResolvedSession {
   readonly id: string
+  readonly hostID?: string
   readonly title?: string
   readonly alias?: string
   readonly parentID?: string
@@ -117,8 +141,6 @@ const ALIAS_KEY = "aliases"
 const ALIAS_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
 const RESERVED_ALIASES = new Set(["self", "me", "you", "all", "everyone"])
 const DEFAULT_LIMIT = 100
-const DEFAULT_TIMEOUT_SECONDS = 300
-const MAX_TIMEOUT_SECONDS = 3600
 
 export class IntercomError extends Error {
   constructor(message: string) {
@@ -310,17 +332,18 @@ function describeError(error: unknown): string {
 
 export class Intercom {
   private readonly host: IntercomHost
-  private readonly options: Required<Pick<IntercomOptions, "scope" | "limit" | "defaultDelivery" | "defaultTimeoutSeconds">>
+  private readonly options: Required<
+    Pick<IntercomOptions, "scope" | "limit" | "defaultDelivery">
+  > &
+    Pick<IntercomOptions, "hostID" | "peers">
   constructor(host: IntercomHost) {
     this.host = host
     this.options = {
       scope: host.options?.scope ?? "directory",
       limit: Math.max(1, Math.min(host.options?.limit ?? DEFAULT_LIMIT, 500)),
       defaultDelivery: host.options?.defaultDelivery ?? "queue",
-      defaultTimeoutSeconds: Math.max(
-        1,
-        Math.min(host.options?.defaultTimeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS),
-      ),
+      hostID: host.options?.hostID,
+      peers: host.options?.peers,
     }
   }
 
@@ -361,7 +384,34 @@ export class Intercom {
   }
 
   private label(resolved: ResolvedSession): string {
-    return resolved.alias ?? resolved.title ?? shortID(resolved.id)
+    const local = resolved.alias ?? resolved.title ?? shortID(resolved.id)
+    return resolved.hostID ? `${resolved.hostID}/${local}` : local
+  }
+
+  private qualified(sessionID: string): string {
+    return `${this.options.hostID ?? "local"}/${sessionID}`
+  }
+
+  private clientFor(hostID?: string): IntercomSessions | PeerSessionClient {
+    if (!hostID || hostID === (this.options.hostID ?? "local")) return this.host.sessions
+    const peer = this.options.peers?.[hostID]
+    if (!peer) throw new IntercomError(`Unknown host "${hostID}". Configure it under plugins.intercom.peers.`)
+    return peer.sessions
+  }
+
+  private async promptSession(input: {
+    sessionID: string
+    hostID?: string
+    text: string
+    delivery: Delivery
+    metadata: Record<string, unknown>
+  }) {
+    return this.clientFor(input.hostID).prompt({
+      sessionID: input.sessionID,
+      text: input.text,
+      delivery: input.delivery,
+      metadata: input.metadata,
+    })
   }
 
   async setAlias(sessionID: string, alias: string | undefined): Promise<string | undefined> {
@@ -404,6 +454,26 @@ export class Intercom {
   async resolve(reference: string, callerID: string, options: { allowSelf?: boolean } = {}): Promise<ResolvedSession> {
     const raw = reference.trim().replace(/^["'`]|["'`]$/g, "")
     if (!raw) throw new IntercomError("Session reference is empty. Pass an alias, title, or session ID.")
+
+    const separator = raw.indexOf("/")
+    if (separator > 0) {
+      const hostID = raw.slice(0, separator)
+      const sessionID = raw.slice(separator + 1)
+      if (!sessionID) throw new IntercomError(`Session reference "${raw}" has no session ID after the host name.`)
+      if (hostID === (this.options.hostID ?? "local")) {
+        const local = await this.describeSession(sessionID)
+        if (local) return local
+      } else {
+        const peer = this.options.peers?.[hostID]
+        if (!peer) throw new IntercomError(`Unknown host "${hostID}". Configure it under plugins.intercom.peers.`)
+        try {
+          const row = await peer.sessions.get({ sessionID })
+          return { ...this.resolveRow(row, emptyAliases()), hostID }
+        } catch (error) {
+          throw new IntercomError(`Could not reach session "${sessionID}" on host "${hostID}": ${describeError(error)}`)
+        }
+      }
+    }
 
     if (/^(self|me|@self|@me)$/i.test(raw)) {
       if (!options.allowSelf) throw new IntercomError("A session cannot send a message to itself.")
@@ -458,7 +528,7 @@ export class Intercom {
   async list(callerID: string, options: { includeChildren?: boolean } = {}): Promise<string> {
     const [sessions, aliases] = await Promise.all([this.listSessions(), this.aliases()])
     const visible = options.includeChildren === true ? sessions : sessions.filter((session) => !session.parentID)
-    if (visible.length === 0) {
+    if (visible.length === 0 && Object.keys(this.options.peers ?? {}).length === 0) {
       return `No sessions found in ${this.options.scope === "directory" ? this.host.directory : "this project"}.`
     }
     const caller = await this.describeSession(callerID)
@@ -475,7 +545,27 @@ export class Intercom {
     const selfLine = caller
       ? `You are ${caller.alias ? `@${caller.alias}` : "(no alias)"} — ${caller.title ?? "(untitled)"} — ${caller.id}.\n`
       : ""
-    return `${selfLine}${visible.length} session${visible.length === 1 ? "" : "s"} (scope: ${this.options.scope}):\n${lines.join("\n")}\n\nAddress a session by alias, title, or session ID. Set your own alias with intercom_name.`
+    const remote = await Promise.all(
+      Object.values(this.options.peers ?? {}).map(async (peer) => {
+        try {
+          const page = await peer.sessions.list({ limit: this.options.limit, order: "desc", archived: false })
+          const rows = page.data.filter(
+            (session) => !session.time.archived && (options.includeChildren === true || !session.parentID),
+          )
+          return rows.map((session) => {
+            const status = statusOf(session)
+            return `- ${peer.id}/${session.id} (${status}) — ${session.title?.trim() || "(untitled)"} — ${session.id}`
+          })
+        } catch (error) {
+          return [`- ${peer.id}: unavailable (${describeError(error)})`]
+        }
+      }),
+    )
+    const remoteLines = remote.flat()
+    const total = visible.length + remoteLines.filter((line) => !line.includes(": unavailable (")).length
+    const localLines = lines.length ? lines.join("\n") : "(no local sessions)"
+    const remoteSection = remoteLines.length ? `\nRemote hosts:\n${remoteLines.join("\n")}` : ""
+    return `${selfLine}${total} session${total === 1 ? "" : "s"} (scope: ${this.options.scope}):\n${localLines}${remoteSection}\n\nAddress local sessions by alias, title, or ID. Address remote sessions as host/sessionID. Set your own alias with intercom_name.`
   }
 
   async send(input: {
@@ -488,28 +578,32 @@ export class Intercom {
     const text = input.message.trim()
     if (!text) throw new IntercomError("Message is empty.")
     const target = await this.resolve(input.to, input.callerID)
-    if (target.id === input.callerID) throw new IntercomError("A session cannot send a message to itself.")
+    if (target.id === input.callerID && (!target.hostID || target.hostID === (this.options.hostID ?? "local"))) {
+      throw new IntercomError("A session cannot send a message to itself.")
+    }
 
     const fromAlias = await this.aliasFor(input.callerID)
     const fromLabel = fromAlias ?? (await this.describeSession(input.callerID))?.title ?? shortID(input.callerID)
     const delivery = input.replyTo ? "steer" : (input.delivery ?? this.options.defaultDelivery)
+    const from = this.qualified(input.callerID)
 
-    const inbox = await this.host.sessions.prompt({
+    const inbox = await this.promptSession({
       sessionID: target.id,
+      hostID: target.hostID,
       text: formatIncoming({
         fromLabel,
-        fromID: input.callerID,
+        fromID: from,
         text,
         expectsReply: false,
       }),
       delivery,
       metadata: {
         intercom: {
-          kind: "message",
-          ...(input.replyTo ? { kind: "reply", requestID: input.replyTo } : {}),
-          from: input.callerID,
+          kind: input.replyTo ? "reply" : "message",
+          ...(input.replyTo ? { requestID: input.replyTo } : {}),
+          from,
           fromAlias,
-          to: target.id,
+          to: target.hostID ? `${target.hostID}/${target.id}` : target.id,
           ...(input.replyTo ? { body: text, replyTo: input.replyTo } : {}),
           createdAt: Date.now(),
         },
@@ -530,6 +624,9 @@ export class Intercom {
     const parent = input.parent?.trim()
       ? await this.resolve(input.parent, input.callerID, { allowSelf: true })
       : undefined
+    if (parent?.hostID && parent.hostID !== (this.options.hostID ?? "local")) {
+      throw new IntercomError("A new session can only be created under a parent session on this host.")
+    }
     const created = await this.host.sessions.create({
       title,
       agent,
@@ -556,17 +653,20 @@ export class Intercom {
     const text = input.message.trim()
     if (!text) throw new IntercomError("Message is empty.")
     const target = await this.resolve(input.to, input.callerID)
-    if (target.id === input.callerID) throw new IntercomError("A session cannot ask itself.")
+    if (target.id === input.callerID && (!target.hostID || target.hostID === (this.options.hostID ?? "local"))) {
+      throw new IntercomError("A session cannot ask itself.")
+    }
 
     const fromAlias = await this.aliasFor(input.callerID)
     const fromLabel = fromAlias ?? (await this.describeSession(input.callerID))?.title ?? shortID(input.callerID)
     const requestID = `req_${crypto.randomUUID()}`
 
-    const inbox = await this.host.sessions.prompt({
+    const inbox = await this.promptSession({
       sessionID: target.id,
+      hostID: target.hostID,
       text: formatIncoming({
         fromLabel,
-        fromID: input.callerID,
+        fromID: this.qualified(input.callerID),
         text,
         expectsReply: true,
         replyTo: requestID,
@@ -577,9 +677,9 @@ export class Intercom {
         intercom: {
           kind: "question",
           requestID,
-          from: input.callerID,
+          from: this.qualified(input.callerID),
           fromAlias,
-          to: target.id,
+          to: target.hostID ? `${target.hostID}/${target.id}` : target.id,
           createdAt: Date.now(),
         },
       },
@@ -601,7 +701,7 @@ export class Intercom {
           status: "idle" as const,
         }
     const limit = Math.max(1, Math.min(input.limit ?? 10, 50))
-    const messages = await this.host.sessions.context({ sessionID: target.id })
+    const messages = await this.clientFor(target.hostID).context({ sessionID: target.id })
     const selected = messages
       .filter((message) => {
         if (input.assistantOnly === true) return message.type === "assistant"

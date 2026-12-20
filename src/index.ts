@@ -1,19 +1,68 @@
 import { Plugin } from "@opencode/plugin"
-import { Intercom, type Delivery, type IntercomOptions } from "./intercom.ts"
+import { OpenCode } from "@opencode/client"
+import {
+  Intercom,
+  type Delivery,
+  type IntercomOptions,
+  type IntercomPeer,
+  type PeerSessionClient,
+} from "./intercom.ts"
 
 const NAMESPACE = "intercom"
 
 function readOptions(options: Readonly<Record<string, unknown>>): IntercomOptions {
   const scope = options.scope
   const delivery = options.defaultDelivery
+  const hostID = typeof options.hostID === "string" ? options.hostID.trim() : undefined
+  const peers: Record<string, IntercomPeer> = {}
+  if (typeof options.peers === "object" && options.peers !== null && !Array.isArray(options.peers)) {
+    for (const [id, value] of Object.entries(options.peers)) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(id)) {
+        throw new Error(`Intercom peer ID "${id}" is invalid.`)
+      }
+      if (id === hostID) throw new Error(`Intercom peer ID "${id}" matches this host's hostID.`)
+      if (typeof value !== "object" || value === null || Array.isArray(value)) continue
+      const peerConfig = value as Record<string, unknown>
+      if (typeof peerConfig.url !== "string") continue
+      const url = peerConfig.url.trim().replace(/\/+$/, "")
+      let parsed: URL
+      try {
+        parsed = new URL(url)
+      } catch {
+        throw new Error(`Intercom peer "${id}" has an invalid URL.`)
+      }
+      if (parsed.username || parsed.password) {
+        throw new Error(`Intercom peer "${id}" URL must not embed credentials. Use passwordEnv instead.`)
+      }
+      if (parsed.protocol !== "https:" && parsed.hostname !== "localhost" && parsed.hostname !== "127.0.0.1") {
+        throw new Error(`Intercom peer "${id}" must use HTTPS, unless it connects to localhost.`)
+      }
+      const passwordEnv = typeof peerConfig.passwordEnv === "string" ? peerConfig.passwordEnv : undefined
+      const password = passwordEnv ? process.env[passwordEnv] : undefined
+      if (passwordEnv && !password) {
+        throw new Error(`Intercom peer "${id}" requires environment variable ${passwordEnv}.`)
+      }
+      const username = typeof peerConfig.username === "string" ? peerConfig.username : "opencode"
+      const headers = password
+        ? { Authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` }
+        : undefined
+      const client = OpenCode.make({ baseUrl: url, headers })
+      peers[id] = {
+        id,
+        url,
+        sessions: client.session as unknown as PeerSessionClient,
+      }
+    }
+  }
+  if (Object.keys(peers).length > 0 && !hostID) {
+    throw new Error("Set plugins.intercom.hostID when configuring inter-host peers.")
+  }
   return {
+    hostID,
+    peers,
     scope: scope === "project" || scope === "all" || scope === "directory" ? scope : undefined,
     limit: typeof options.limit === "number" && Number.isFinite(options.limit) ? options.limit : undefined,
     defaultDelivery: delivery === "queue" || delivery === "steer" ? delivery : undefined,
-    defaultTimeoutSeconds:
-      typeof options.defaultTimeoutSeconds === "number" && Number.isFinite(options.defaultTimeoutSeconds)
-        ? options.defaultTimeoutSeconds
-        : undefined,
   }
 }
 
